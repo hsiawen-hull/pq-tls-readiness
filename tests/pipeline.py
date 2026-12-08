@@ -41,7 +41,7 @@ def offline(d, egress_ip="203.0.113.7", calls=None, crash_after=None):
     tr = synth.transcripts()
     clock = itertools.count()
     saved = (probe.openssl_ok, probe.handshake, probe.leaf_info, netcheck.vantage, netcheck.cymru, time.sleep, tiers.now,
-             socket.gethostbyname_ex, join.cname)
+             socket.gethostbyname_ex, socket.getaddrinfo, join.cname)
     state = {"n": 0}
 
     def handshake(ip, port, sni, args, timeout=12):
@@ -56,7 +56,7 @@ def offline(d, egress_ip="203.0.113.7", calls=None, crash_after=None):
         return {"leaf_sha256": "ab" * 32, "subject": "CN=synthetic", "issuer": "CN=Synthetic CA", "not_after": "Jan 1 00:00:00 2030 GMT",
                 "key_alg": "rsaEncryption", "key_bits": "2048", "sig_alg": "sha256WithRSAEncryption"}
 
-    def vantage(scope, forbid_asns=(), timeout=15):
+    def vantage(scope, forbid_asns=(), families=(4,), timeout=15):
         v = {"ok": True, "ip": egress_ip, "asn": 64496, "as_name": "TEST-EGRESS", "text": f"{egress_ip} AS64496 TEST-EGRESS"}
         if scope.inside_allow(egress_ip): v.update(ok=False, reason="egress is inside the scope")
         elif 64496 in set(forbid_asns): v.update(ok=False, reason="egress AS64496 is listed in --forbid-asn")
@@ -67,6 +67,11 @@ def offline(d, egress_ip="203.0.113.7", calls=None, crash_after=None):
         if ips: return (host, [], ips)
         raise socket.gaierror(socket.EAI_NONAME, "not in fixture")
 
+    def gai(host, port, *a, **k):
+        ips = fx["dns"].get(host)
+        if not ips: raise socket.gaierror(socket.EAI_NONAME, "not in fixture")
+        return [(socket.AF_INET6 if ":" in i else socket.AF_INET, socket.SOCK_STREAM, 6, "", (i, port)) for i in ips]
+
     def fixed_now():
         return f"2026-01-15T10:{next(clock) // 60 % 60:02d}:{next(clock) % 60:02d}-08:00"
 
@@ -74,13 +79,13 @@ def offline(d, egress_ip="203.0.113.7", calls=None, crash_after=None):
     probe.openssl_ok = lambda: (True, "OpenSSL 3.5.0 (test)")
     probe.handshake, probe.leaf_info = handshake, leaf_info
     netcheck.vantage, netcheck.cymru = vantage, (lambda ips, timeout=60: {ip: (64500, "", "SYNTHETIC-NET") for ip in ips})
-    time.sleep, tiers.now, socket.gethostbyname_ex = (lambda s: None), fixed_now, gh
+    time.sleep, tiers.now, socket.gethostbyname_ex, socket.getaddrinfo = (lambda s: None), fixed_now, gh, gai
     join.cname = lambda host: fx["cnames"].get(host, "")
     try:
         yield
     finally:
         (probe.openssl_ok, probe.handshake, probe.leaf_info, netcheck.vantage, netcheck.cymru, time.sleep, tiers.now,
-         socket.gethostbyname_ex, join.cname) = saved
+         socket.gethostbyname_ex, socket.getaddrinfo, join.cname) = saved
         os.environ.update(saved_env)
 
 
@@ -95,9 +100,9 @@ def run(d, enriched=False, report_args=()):
             jargs += ["--external-name", "ExampleRatings"]
         join.main(jargs)
         os.environ["PQTLS_TODAY"] = "2026-01-15"
-        report.main(["--dir", d, "--name", "Example University", "--out", f"{d}/report", "--author", "the example assessor",
+        report.main(["--dir", d, "--name", "Example Org", "--out", f"{d}/report", "--author", "the example assessor",
                      *report_args])
-    return f"{d}/report/ExampleUniversity_PQ_readiness_2026-01-15"
+    return f"{d}/report/ExampleOrg_PQ_readiness_2026-01-15"
 
 
 def write_third_party(d):
@@ -115,8 +120,8 @@ def write_third_party(d):
                         "TLSv1.3" if sh else "", "", "2026-01-11" if sh else "", sh, "2026-01-15"])
     with open(f"{d}/external_tls_findings.csv", "w", newline="") as f:
         w = csv.writer(f); w.writerow(["evidence_key", "observed", "grade", "messages", "last_seen", "pq_flag"])
-        w.writerow(["old.example.edu:443", "198.51.100.25:443", "F", "SSLv3 enabled", "2026-01-05", "False"])
-        w.writerow(["www.example.edu:443", "198.51.100.20:443", "A", "", "2026-01-05", "True"])
-        w.writerow(["status.example.edu:443", "192.0.2.30:443", "A", "", "2026-01-05", "False"])  # a cloud name only it knows
+        w.writerow(["old.example.org:443", "198.51.100.25:443", "F", "SSLv3 enabled", "2026-01-05", "False"])
+        w.writerow(["www.example.org:443", "198.51.100.20:443", "A", "", "2026-01-05", "True"])
+        w.writerow(["status.example.org:443", "192.0.2.30:443", "A", "", "2026-01-05", "False"])  # a cloud name only it knows
     for name, st in (("censys", "used"), ("shodan", "used")):
         tiers.record_source(d, name, st, "synthetic")

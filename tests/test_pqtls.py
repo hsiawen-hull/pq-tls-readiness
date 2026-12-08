@@ -93,6 +93,93 @@ class Parsing(unittest.TestCase):
             netcheck.path_check("198.51.100.1", 443, 18, "aa", lookup=lambda i, p: {"bb"})
 
 
+class Hardening(Base):
+    def test_cidr_with_host_bits_is_rejected(self):
+        p = f"{self.tmp}/s.txt"
+        with open(p, "w") as f: f.write("198.51.100.42/24\n")
+        with self.assertRaises(SystemExit): netcheck.Scope(p)
+        with open(p, "w") as f: f.write("198.51.100.42\n198.51.100.64/26\n")
+        sc = netcheck.Scope(p)
+        self.assertTrue(sc.contains("198.51.100.42")); self.assertFalse(sc.contains("198.51.100.43"))
+
+    def test_nonzero_exit_is_not_a_handshake(self):
+        self.assertFalse(tiers.parse(synth.t13() + "\nRC=1")["ok"])
+        self.assertTrue(tiers.parse(synth.t13() + "\nRC=0")["ok"])
+
+    def test_markdown_and_spreadsheet_escaping(self):
+        self.assertEqual(report.md("a\\|b"), "a\\\\\\|b")  # backslash escaped before the pipe
+        self.assertEqual(report.cell("=HYPERLINK(1)"), "'=HYPERLINK(1)"); self.assertEqual(report.cell("ok"), "ok")
+
+    def test_egress_fails_closed_when_ipv6_undetermined(self):
+        sc_file = f"{self.tmp}/s.txt"
+        with open(sc_file, "w") as f: f.write("198.51.100.0/24\n2001:db8:1::/48\n")
+        saved = (netcheck.egress_ip, netcheck.cymru)
+        def eg(fam, timeout=15):
+            if fam == 6: raise OSError("no v6 route")
+            return "203.0.113.7"
+        netcheck.egress_ip, netcheck.cymru = eg, (lambda ips, timeout=60: {i: (64496, "", "X") for i in ips})
+        try:
+            v = netcheck.vantage(netcheck.Scope(sc_file), families=(4, 6))
+        finally:
+            netcheck.egress_ip, netcheck.cymru = saved
+        self.assertFalse(v["ok"]); self.assertIn("IPv6", v["reason"])
+
+    def test_cloud_check_contacts_only_authorized_checked_addresses(self):
+        import cloud_http
+        d = f"{self.tmp}/c"; os.makedirs(d)
+        with open(f"{d}/passive_only.csv", "w") as f:
+            f.write("asset,observed,cname,why_not_probed\n" + "".join(f"{h}:443,,,x\n" for h in
+                    ("ok.example.net", "notlisted.example.net", "sneaky.example.net", "dual.example.net")))
+        with open(f"{d}/scope.txt", "w") as f: f.write("198.51.100.0/24\n2001:db8:1::/48\n")
+        with open(f"{d}/auth.txt", "w") as f: f.write("ok.example.net\nsneaky.example.net\ndual.example.net\n")
+        dns = {"ok.example.net": ["192.0.2.10"], "notlisted.example.net": ["192.0.2.11"],
+               "sneaky.example.net": ["192.0.2.12", "198.51.100.9"], "dual.example.net": ["192.0.2.13", "2001:db8:1::5"]}
+        contacted = []
+        saved = (cloud_http.head, netcheck.resolve_all, netcheck.vantage, cloud_http.time.sleep)
+        cloud_http.head = lambda host, address, verify, timeout=10: (contacted.append((host, address)) or (200, ""))
+        netcheck.resolve_all = lambda h: dns.get(h, [])
+        netcheck.vantage = lambda scope, forbid_asns=(), families=(4,), timeout=15: {"ok": True, "text": "T"}
+        cloud_http.time.sleep = lambda s: None
+        try:
+            cloud_http.main(["--dir", d, "--scope", f"{d}/scope.txt", "--authorized", f"{d}/auth.txt"])
+        finally:
+            cloud_http.head, netcheck.resolve_all, netcheck.vantage, cloud_http.time.sleep = saved
+        self.assertEqual(contacted, [("ok.example.net", "192.0.2.10")])  # pinned to the checked address
+        got = {r["host"]: r["cloud_class"] for r in rows(f"{d}/cloud_http.csv")}
+        self.assertEqual(got, {"ok.example.net": "service", "notlisted.example.net": "not_authorized",
+                               "sneaky.example.net": "in_scope", "dual.example.net": "in_scope"})
+        with self.assertRaises(SystemExit):
+            cloud_http.main(["--dir", d, "--scope", f"{d}/scope.txt", "--authorized", f"{d}/auth.txt", "--gap", "0"])
+
+    def test_external_record_for_other_vhost_is_not_attributed(self):
+        d = f"{self.tmp}/b"; pipeline.run(d)
+        with open(f"{d}/external_tls_findings.csv", "w") as f:
+            f.write("evidence_key,observed,grade,messages,last_seen,pq_flag\n"
+                    "other.example.org:443,198.51.100.20:443,A,,2026-01-05,True\n"
+                    "portal.example.org:443,198.51.100.21:443,A,,2026-01-05,True\n"
+                    "portal.example.org:443,198.51.100.21:443,A,,2026-01-06,False\n")
+        with pipeline.offline(d):
+            join.main(["--dir", d, "--scope", f"{d}/scope.txt", "--external-name", "X"])
+        p = {r["ip"]: r for r in rows(f"{d}/pqc_posture.csv")}
+        self.assertEqual(p["198.51.100.20"]["external_pq"], "")  # record for another name on the same address
+        self.assertEqual(p["198.51.100.21"]["external_pq"], "")  # conflicting records: unknown, not a pick
+
+    def test_resume_refuses_a_different_egress(self):
+        d = f"{self.tmp}/r"; synth.write_inputs(d)
+        with pipeline.offline(d, crash_after=10), self.assertRaises(KeyboardInterrupt):
+            probe.main(["--targets", f"{d}/targets.csv", "--scope", f"{d}/scope.txt", "--out", d])
+        with pipeline.offline(d, egress_ip="203.0.113.99"), self.assertRaises(SystemExit) as cm:
+            probe.main(["--targets", f"{d}/targets.csv", "--scope", f"{d}/scope.txt", "--out", d])
+        self.assertIn("different egress", str(cm.exception))
+
+    def test_truncated_raw_line_does_not_break_reparse(self):
+        d = f"{self.tmp}/r"; synth.write_inputs(d)
+        with pipeline.offline(d):
+            probe.main(["--targets", f"{d}/targets.csv", "--scope", f"{d}/scope.txt", "--out", d])
+        with open(f"{d}/probe_raw.jsonl", "a") as f: f.write('{"at": "2026-01-1')
+        probe.reparse(d)
+
+
 class Probe(Base):
     def probe(self, d, calls=None, crash_after=None, extra=()):
         synth.write_inputs(d)
@@ -106,7 +193,7 @@ class Probe(Base):
             self.assertEqual(got[k]["tier"], t, k)
             for wk in weak: self.assertIn(wk, got[k]["classical_weak"], k)
         self.assertEqual(got[("198.51.100.30", "443", "")]["no_reply"], "timed out")
-        self.assertEqual(got[("198.51.100.31", "8443", "files.example.edu")]["no_reply"], "connection refused")
+        self.assertEqual(got[("198.51.100.31", "8443", "files.example.org")]["no_reply"], "connection refused")
         self.assertTrue(got[("198.51.100.40", "10443", "")]["path_check"].startswith("unverified"))
 
     def test_out_of_scope_target_never_contacted(self):
@@ -160,7 +247,8 @@ class Report(Base):
         self.assertIn("No outside scan data was used", md)
         self.assertIn("none was available for this report", md)
         self.assertIn("1 service presented a certificate that could not be compared", md)
-        self.assertIn("1 offers the hybrid with no older protocols, but whether", md)
+        self.assertIn("2 offer the hybrid with no older protocol answering, but at least one fallback check gave no clear", md)
+        self.assertIn("1 service answered TLS but the post-quantum checks did not complete", md)
         p = rows(f"{self.tmp}/b/pqc_posture.csv")
         self.assertTrue(all(r["ex_agreement"] == r["cs_agreement"] == r["sh_agreement"] == "not-used" for r in p))
 
@@ -173,7 +261,7 @@ class Report(Base):
         self.assertIn("**EXT** = ExampleRatings, **CS** = Censys, **SH** = Shodan", md)
         self.assertIn("## Comparison with other external vantages", md)
         self.assertIn("ExampleRatings also reports SSLv3", md)
-        self.assertIn("status.example.edu", md)  # cloud name known only to the external source
+        self.assertIn("status.example.org", md)  # cloud name known only to the external source
         self.assertIn("Shodan completed TLS here when last scanned", md)
 
     def test_csv_ids_equal_next_step_ids(self):
@@ -189,22 +277,22 @@ class Report(Base):
         with open(f"{d}/deny.txt", "w") as f: f.write("Other-Client\n")
         shutil.rmtree(f"{d}/report")
         with pipeline.offline(d), self.assertRaises(SystemExit) as cm:
-            report.main(["--dir", d, "--name", "Example University", "--out", f"{d}/report", "--deny-terms", f"{d}/deny.txt"])
+            report.main(["--dir", d, "--name", "Example Org", "--out", f"{d}/report", "--deny-terms", f"{d}/deny.txt"])
         self.assertIn("REFUSED", str(cm.exception)); self.assertFalse(os.path.exists(f"{d}/report"))
 
     def test_report_date_is_the_probe_date(self):
         d = f"{self.tmp}/b"; pipeline.run(d)
         with open(f"{d}/cloud_http.csv", "w", newline="") as f:
             w = csv.writer(f); w.writerow(["host", "status", "location", "redirect_host", "cloud_class", "cert_name_ok", "attempts", "error", "checked_at", "vantage"])
-            w.writerow(["apply.example.edu", "200", "", "", "service", "True", "1", "", "2026-02-01T09:00:00-08:00", "x"])
-            w.writerow(["pay.example.edu", "301", "https://www.example.edu/pay|x", "www.example.edu", "redirect", "True", "1", "", "2026-02-01T09:00:00-08:00", "x"])
+            w.writerow(["apply.example.org", "200", "", "", "service", "True", "1", "", "2026-02-01T09:00:00-08:00", "x"])
+            w.writerow(["pay.example.org", "301", "https://www.example.org/pay|x", "www.example.org", "redirect", "True", "1", "", "2026-02-01T09:00:00-08:00", "x"])
         shutil.rmtree(f"{d}/report")
         with pipeline.offline(d):
-            report.main(["--dir", d, "--name", "Example University", "--out", f"{d}/report"])
+            report.main(["--dir", d, "--name", "Example Org", "--out", f"{d}/report"])
         files = os.listdir(f"{d}/report"); md = read(f"{d}/report/" + [f for f in files if f.endswith(".md")][0])
         self.assertTrue(all("2026-01-15" in f for f in files), files)
         self.assertIn("seven TLS handshakes on 2026-01-15", md); self.assertIn("On 2026-02-01 each name", md)
-        self.assertIn("https://www.example.edu/pay\\|x", md)  # target-controlled text escaped in the table
+        self.assertIn("https://www.example.org/pay\\|x", md)  # target-controlled text escaped in the table
 
     def test_stale_posture_refused(self):
         d = f"{self.tmp}/b"; pipeline.run(d)

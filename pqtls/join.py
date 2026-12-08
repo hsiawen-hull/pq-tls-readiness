@@ -8,10 +8,13 @@ Inputs in the run dir (only probe_results.csv is required):
   external_tls_findings.csv  optional findings from another scanner or ratings service, columns:
                              evidence_key (host:port as reported), observed (ip:port), pq_flag (True/False),
                              last_seen, messages. Name the source with --external-name.
-  names.txt                  optional host names from your discovery (one per line). Names that resolve outside
-                             --scope are listed as cloud/vendor-hosted, with the vendor taken from their DNS CNAME.
+  names.txt                  optional host names from your discovery (one per line). Names that resolve (IPv4 or
+                             IPv6) outside --scope are listed as hosted elsewhere (cloud, vendor or partner), with
+                             the DNS CNAME shown as the likely provider. Ownership is not verified.
 
-Cloud/vendor-hosted names are listed, never assessed: the provider controls their TLS.
+Names hosted elsewhere are listed, never assessed: whoever hosts them controls their TLS.
+External findings are matched strictly: a record counts for a service only when its host name equals the probed name,
+or when it is keyed by address and the service was probed by address. Conflicting records for one name read as unknown.
 A source that was not available reads "not-used" in the agreement columns, never "no record".
 
 Usage: join.py --dir <run dir> --scope scope.txt [--external-name NAME] [--exclude host1,host2]
@@ -36,11 +39,8 @@ CARRY = ["tls12_cipher", "tls13_classical", "tier", "legacy", "indeterminate", "
 PASSIVE_COLS = ["asset", "observed", "cname", "why_not_probed"]
 
 
-def resolve_a(host):
-    try:
-        return sorted(set(socket.gethostbyname_ex(host)[2]))
-    except OSError:
-        return []
+def resolve(host):
+    return N.resolve_all(host) or []
 
 
 def cname(host):
@@ -81,18 +81,18 @@ def main(argv=None):
     src = T.sources(a.dir)
     na = lambda name, v: v if T.used(src, name) else "not-used"  # noqa: E731
 
-    epq = collections.defaultdict(set)
+    epq = collections.defaultdict(lambda: collections.defaultdict(set))  # observed ip:port -> host -> {flags}
     for b in ext:
-        epq[b["observed"]].add((b["evidence_key"].rsplit(":", 1)[0].lower(), b["pq_flag"] == "True"))
+        epq[b["observed"]][b["evidence_key"].rsplit(":", 1)[0].lower().strip("[]")].add(b["pq_flag"] == "True")
     probed = {f"{p['ip']}:{p['port']}" for p in probe}
 
     out = []
     for p in probe:
         hp, host = f"{p['ip']}:{p['port']}", p["sni"]
         ours = T.base(p["pq_posture"]) in ("PQ_HYBRID_PREFERRED", "PQ_HYBRID_SUPPORTED_NOT_PREFERRED")
-        recs = epq.get(hp, set())
-        named = [f for k, f in recs if k == host.lower()]
-        eflag = (named[0] if named else any(f for _, f in recs)) if recs else None
+        recs = epq.get(hp, {})
+        flags = recs.get(host.lower()) if host else recs.get(p["ip"])  # same name, or address-keyed for an address probe
+        eflag = next(iter(flags)) if flags and len(flags) == 1 else None  # conflicting records: unknown, never a pick
         reached = T.base(p["pq_posture"]) != "NO_HANDSHAKE"
         v = vp.get((p["ip"], p["port"], p["sni"]), {})
         row = {**{k: p[k] for k in ("ip", "port", "sni", "role", "pq_posture", "pref_group", "tls12_kex", "classical_weak",
@@ -129,19 +129,19 @@ def main(argv=None):
         if scope.inside_allow(ip): continue  # organization-hosted
         have.add(b["evidence_key"].lower())
         passive.append({"asset": b["evidence_key"], "observed": b["observed"], "cname": cname(host),
-                        "why_not_probed": "cloud/vendor-hosted (outside scope): listed, not probed"})
+                        "why_not_probed": "hosted outside the tested ranges: listed, not probed"})
     if os.path.exists(f"{a.dir}/names.txt"):
         listed = {r["asset"].rsplit(":", 1)[0].lower() for r in passive}
         n_names = n_on = n_dead = 0
         for host in (line.strip().lower().rstrip(".") for line in T.read_text(f"{a.dir}/names.txt").splitlines()):
             if not host or host.startswith("#") or host in excl or host in listed: continue
             n_names += 1; listed.add(host)
-            ips = resolve_a(host)
+            ips = resolve(host)
             if not ips: n_dead += 1; continue
             off = [i for i in ips if f"{i}:443" not in probed and not scope.inside_allow(i)]
             if not off: n_on += 1; continue
             passive.append({"asset": f"{host}:443", "observed": f"{off[0]}:443", "cname": cname(host),
-                            "why_not_probed": "cloud/vendor-hosted (outside scope, from DNS): listed, not probed"})
+                            "why_not_probed": "hosted outside the tested ranges (from DNS): listed, not probed"})
         T.record_source(a.dir, "discovery_names", "used", f"{n_names} names: {n_on} in scope or probed, {n_dead} "
                         f"unresolved, {n_names - n_on - n_dead} cloud/vendor")
     with open(f"{a.dir}/passive_only.csv", "w", newline="") as f:
@@ -151,7 +151,7 @@ def main(argv=None):
     with open(f"{a.dir}/dns.csv", "w", newline="") as f:  # captured once; the report renders from this, not live DNS
         w = csv.writer(f); w.writerow(["name", "addresses", "resolved_at"])
         for h in sorted({p["sni"] for p in probe if p["sni"]}):
-            w.writerow([h, ";".join(resolve_a(h)), at])
+            w.writerow([h, ";".join(resolve(h)), at])
 
     C = collections.Counter(r["tier"] for r in out)
     lines = [f"# Post-quantum TLS posture: run summary", "",

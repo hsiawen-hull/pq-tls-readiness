@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Post-quantum and classical TLS key-exchange posture, one service at a time, from our own handshakes.
 
-Enumeration only: every check is a single TLS ClientHello whose reply (ServerHello or alert) is read before the
-connection is closed. No HTTP request, no credential, no payload. Low and slow: one handshake every --gap seconds
-(minimum 1). Only addresses inside --scope (and outside --deny) are contacted. Use it only on systems you are
-authorized to test.
+Enumeration only: each check is at most one TLS handshake (openssl s_client with empty input), after which the client
+closes the connection. No application data, HTTP request, credential or payload is sent. Low and slow: one handshake
+every --gap seconds (minimum 1), one service at a time. Only addresses inside --scope (and outside --deny) are
+contacted. Use it only on systems you are authorized to test.
 
 Per service:
   pq_pref          X25519MLKEM768 offered first (as current browsers do): which group does the server pick?
@@ -51,10 +51,12 @@ MIN_GAP = 1.0
 
 def handshake(ip, port, sni, args, timeout=12):
     host = f"[{ip}]" if ":" in ip else ip  # IPv6 literal
-    cmd = ["openssl", "s_client", "-connect", f"{host}:{port}"] + (["-servername", sni] if sni else ["-noservername"]) + args
+    # certificate-bearing checks also verify identity: the service name, or the address when no name is given
+    ident = (["-verify_hostname", sni] if sni else ["-verify_ip", ip]) if "-showcerts" in args else []
+    cmd = ["openssl", "s_client", "-connect", f"{host}:{port}"] + (["-servername", sni] if sni else ["-noservername"]) + args + ident
     try:
         p = subprocess.run(cmd, input=b"", capture_output=True, timeout=timeout)
-        out = (p.stdout + p.stderr).decode(errors="replace")
+        out = (p.stdout + p.stderr).decode(errors="replace") + f"\nRC={p.returncode}"
     except subprocess.TimeoutExpired as e:  # keep what arrived: a partial transcript still shows how far it got
         out = "TIMEOUT\n" + ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace")
     return out
@@ -108,8 +110,11 @@ def write_atomic(fn, fields, rows):
 def load_raw(out):
     """Last record per (service, check): parsed result, trimmed transcript, timestamp."""
     recs = {}
-    for line in T.read_text(f"{out}/probe_raw.jsonl").splitlines():
-        d = json.loads(line)
+    for n, line in enumerate(T.read_text(f"{out}/probe_raw.jsonl").splitlines(), 1):
+        try:
+            d = json.loads(line)
+        except ValueError:  # a line cut short by an interruption: skip it, do not abort the whole reparse
+            print(f"[skip] probe_raw.jsonl line {n}: not valid JSON (interrupted write?)"); continue
         k = (d["ip"], str(d["port"]), d["sni"] or "")
         r = T.parse(d["transcript"])
         r["timeout"] = r["timeout"] or str(d.get("timeout")) == "True"
@@ -185,11 +190,19 @@ def main(argv=None):
     if outside:
         print(f"[skip] {len(outside)} target(s) outside --scope or inside --deny: {', '.join(outside[:10])}", flush=True)
 
-    v = N.vantage(scope, [int(x) for x in a.forbid_asn.split(",") if x.strip()])
+    fams = sorted({6 if ":" in t["ip"] else 4 for t in targets if scope.contains(t["ip"])}) or [4]
+    v = N.vantage(scope, [int(x) for x in a.forbid_asn.split(",") if x.strip()], families=fams)
     if not v.get("ok"): sys.exit(f"egress check failed: {v.get('reason')} ({v.get('text', '')})")
+    cs = N.censys_configured()
+    # resume / --only must not mix evidence from a different vantage or interception reference into one run
+    prev = T.sources(a.out).get("probe_config")
+    cfg = {"egress": v["text"], "censys": cs}
+    if prev and prev.get("detail") and json.loads(prev["detail"]) != cfg:
+        sys.exit(f"{a.out} was started with a different egress or Censys configuration ({prev['detail']} vs "
+                 f"{json.dumps(cfg)}); use a new --out directory rather than mixing evidence in one run")
+    T.record_source(a.out, "probe_config", "used", json.dumps(cfg))
     T.record_source(a.out, "egress_check", "used", f"egress {v['text']}; not inside scope"
                     + (f"; not in forbidden ASNs {a.forbid_asn}" if a.forbid_asn else ""))
-    cs = N.censys_configured()
     T.record_source(a.out, "interception_reference", "used" if cs else "not configured",
                     "Censys certificate records for untrusted leaves" if cs else "no Censys key: untrusted leaves cannot be compared")
     print("[*] vantage:", v["text"], flush=True)
@@ -209,25 +222,25 @@ def main(argv=None):
             if not scope.contains(ip): continue
             if not only and (ip, str(port), sni or "") in done:
                 print(f"[done] {ip}:{port} {sni or '-'}: already in {fn}", flush=True); continue
-            res, kept, at, cert, verify = {}, {}, {}, {}, None
+            res, kept, at, cert, path = {}, {}, {}, {}, ""
             for name, args in [c for c in T.CHECKS if not only or c[0] in only]:
                 out = handshake(ip, port, sni, args)
                 kept[name], at[name] = T.trim(out), T.now()
                 res[name] = T.parse(kept[name])
-                if name == "pq_pref" or (name in ("tls12", "tls13_classical") and not cert):
-                    cert, verify = leaf_info(out), res[name]["verify"]
                 raw.write(json.dumps({"at": at[name], "ip": ip, "port": port, "sni": sni, "check": name,
                                       "vantage": v["text"], **res[name], "transcript": kept[name]}, default=str) + "\n")
-                raw.flush(); time.sleep(a.gap)
-            path = ""
-            if cert.get("leaf_sha256"):
-                try:
-                    path = "|".join(N.path_check(ip, port, verify, cert["leaf_sha256"]))
-                except N.InterceptionError as e:
-                    sys.exit(f"[ABORT] {e} (finished services are in {fn})")
+                raw.flush()
+                if not cert and "-showcerts" in args:
+                    cert = leaf_info(out)
+                    if cert.get("leaf_sha256"):  # check the path on the first certificate, before any further handshake
+                        try:
+                            path = "|".join(N.path_check(ip, port, res[name]["verify"], cert["leaf_sha256"]))
+                        except N.InterceptionError as e:
+                            sys.exit(f"[ABORT] {e} (finished services are in {fn})")
+                time.sleep(a.gap)
             if only:
                 print(f"{ip}:{port} {sni or '-':32s} " + " ".join(
-                    f"{k}={'ok' if r['ok'] else 'refused'}({r['version'] or '-'} {r['group'] or ''})" for k, r in res.items()), flush=True)
+                    f"{k}={T.outcome(r)}({r['version'] or '-'} {r['group'] or ''})" for k, r in res.items()), flush=True)
                 continue
             row = {"ip": ip, "port": port, "sni": sni or "", "role": t.get("role", ""), "source": t.get("source", ""),
                    "origin_asn": (origin.get(ip) or (None,))[0] or "", **derive(res, kept, at),

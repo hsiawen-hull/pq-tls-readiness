@@ -1,4 +1,4 @@
-apply.example.edu
-gone.example.edu
-pay.example.edu
-www.example.edu
+apply.example.org
+gone.example.org
+pay.example.org
+www.example.org

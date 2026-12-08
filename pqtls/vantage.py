@@ -45,7 +45,8 @@ def from_censys(h, port):
             tls13 = "tlsv1_3" in vers
             return {"cs_versions": ";".join(filter(None, vers)), "cs_kex_group": t.get("key_exchange_group") or "",
                     "cs_pqc_groups": ";".join(pqg), "cs_seen": (s.get("scan_time") or "")[:10],
-                    "cs_pq": bool(pqg) if (pqg or tls13 or vers) else ""}
+                    # no TLS 1.3 = conclusively no post-quantum; TLS 1.3 without a pqc_groups field = unknown, not "no"
+                    "cs_pq": True if pqg else (False if (vers and not tls13) or "pqc_groups" in t else "")}
     return {"cs_versions": "", "cs_kex_group": "", "cs_pqc_groups": "", "cs_seen": "", "cs_pq": ""}
 
 
@@ -69,10 +70,11 @@ def main(argv=None):
     cs_on, sh_on = N.censys_configured(), N.shodan_configured()
     hosts, err = {}, {"censys": 0, "shodan": 0}
     for ip in sorted({p["ip"] for p in probe}):
-        cs = cached(f"{raw}/censys_{ip}.json", lambda: N.censys_host(ip), lambda d: True) if cs_on else None
+        safe = ip.replace(":", "_")  # IPv6 literals are not valid file names everywhere
+        cs = cached(f"{raw}/censys_{safe}.json", lambda: N.censys_host(ip), lambda d: True) if cs_on else None
         sh = None
         if sh_on:
-            sh = cached(f"{raw}/shodan_{ip}.json", lambda: N.shodan_host(ip), lambda d: "error" not in d or d["error"] == "HTTP 404")
+            sh = cached(f"{raw}/shodan_{safe}.json", lambda: N.shodan_host(ip), lambda d: "error" not in d or d["error"] == "HTTP 404")
             time.sleep(1.2)
         err["censys"] += cs_on and cs is None
         err["shodan"] += sh_on and bool(sh) and "error" in sh and sh["error"] != "HTTP 404"

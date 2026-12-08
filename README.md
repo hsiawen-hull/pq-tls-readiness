@@ -8,8 +8,9 @@ decrypt later"). The fix for new sessions is the hybrid **X25519MLKEM768** group
 TLS 1.3. This tool checks, service by service, whether that hybrid is offered, preferred and enforced, and what older
 encryption is still accepted.
 
-> **Use it only on systems you are authorized to test.** The probe sends real TLS handshakes. It refuses to contact any
-> address outside the scope file you give it.
+> **Use it only on systems you are authorized to test.** The probe sends real TLS handshakes and refuses to contact any
+> address outside the scope file you give it. The optional cloud-name check contacts only host names you list
+> separately as authorized.
 
 ## What it does
 
@@ -18,7 +19,7 @@ encryption is still accepted.
 | 1. Probe | `pqtls/probe.py` | Eight TLS handshakes per service, one every few seconds, only to addresses inside `--scope` |
 | 2. Cross-check (optional) | `pqtls/vantage.py` | Censys / Shodan API lookups by address. None to the target |
 | 3. Join | `pqtls/join.py` | DNS lookups only |
-| 4. Cloud names (optional) | `pqtls/cloud_http.py` | At most a few HTTPS `HEAD /` requests per cloud or vendor name |
+| 4. Cloud names (optional) | `pqtls/cloud_http.py` | At most four HTTPS `HEAD /` requests per name, only for names listed in `--authorized` |
 | 5. Report | `pqtls/report.py` | None |
 
 Each service ends in one tier:
@@ -27,12 +28,18 @@ Each service ends in one tier:
 |---|---|
 | Post-quantum only | Hybrid negotiated; TLS 1.2 and older refused; classical-only TLS 1.3 refused |
 | Post-quantum with classical fallback | Hybrid for current clients; a client offering only classical groups still connects |
-| Hybrid, classical-only not tested | Hybrid, no older protocols, but the classical-only check did not run or timed out |
+| Hybrid, fallback checks incomplete | Hybrid, no older protocol answered, but a fallback check gave no clear answer |
 | Hybrid with legacy fallback (weak) | Hybrid offered, but TLS 1.2 or older still accepted |
 | Hybrid supported, not preferred (weak) | The server chooses a classical group when the client offers both |
 | TLS 1.3, classical only | TLS 1.3 without the hybrid |
 | No TLS 1.3 | TLS 1.2 or older only: the hybrid is not possible yet |
+| Checks incomplete | TLS answered, but the check that decides post-quantum support gave no clear answer |
 | No handshake | Did not answer from this vantage (timed out / refused / rejected) |
+
+A refusal means the server answered the offer with a TLS alert, or reset or closed the connection after receiving it (the
+way many TLS stacks and middleboxes turn down an unsupported version or group). A timeout or a failure to connect is
+reported as incomplete, never as refused, so the tool does not claim "no fallback" or "no hybrid" without an answer. Results describe
+the offers the probe made (the classical-only check offers X25519, P-256, P-384 and P-521).
 
 Older encryption is reported separately: TLS 1.0/1.1, RSA key transport (no forward secrecy) and weak Diffie-Hellman.
 
@@ -46,7 +53,8 @@ Older encryption is reported separately: TLS 1.0/1.1, RSA key transport (no forw
 
 ```sh
 mkdir -p runs/example-org
-cp targets.csv scope.txt runs/example-org/          # see "Inputs"
+# start from the example inputs and replace them with your own services and authorized ranges (see "Inputs")
+cp examples/sample-run/targets.csv examples/sample-run/scope.txt runs/example-org/
 python3 pqtls/probe.py --targets runs/example-org/targets.csv --scope runs/example-org/scope.txt --out runs/example-org
 python3 pqtls/join.py  --dir runs/example-org --scope runs/example-org/scope.txt
 python3 pqtls/report.py --dir runs/example-org --name "Example Org" --out runs/example-org/report --author "Your Team"
@@ -62,12 +70,15 @@ A complete synthetic run (inputs, intermediate files and the finished report) is
 - `role` is free text. A role containing `edge`, `vpn` or `firewall` marks a firewall/VPN service, which gets different
   next steps, because its clients are usually managed. Adding `sample` means "one of many addresses for the same device".
 
-**`scope.txt`**: the CIDR ranges you are authorized to test, one per line. Every probed address must be inside it.
-`--deny deny.txt` takes ranges out again. The probe also refuses to run when this machine's own public address is inside
-the scope (that would be an internal view) or in an AS listed with `--forbid-asn`.
+**`scope.txt`**: the CIDR ranges you are authorized to test, one per line (a bare address means that one host). Every
+probed address must be inside it. A range with host bits set, such as `198.51.100.42/24`, is an error rather than being
+widened silently. `--deny deny.txt` takes ranges out again. The probe also refuses to run when this machine's own public
+address is inside the scope (that would be an internal view) or in an AS listed with `--forbid-asn`.
 
-**`names.txt`** (optional): host names from your discovery. Names that resolve outside the scope are listed as cloud or
-vendor-hosted, with the vendor taken from their DNS CNAME. They are never probed.
+**`names.txt`** (optional): host names from your discovery. Names that resolve (IPv4 or IPv6) outside the scope are
+listed as hosted elsewhere (cloud, vendor or partner), with their DNS CNAME shown as the likely provider; ownership is
+not verified. They are never probed. To sort them into real services and redirect-only names, run `cloud_http.py` with
+`--authorized` listing the names whose owner and host have agreed to a HEAD request.
 
 **`external_tls_findings.csv`** (optional): findings from another scanner or ratings service, with the columns
 `evidence_key` (host:port), `observed` (ip:port), `pq_flag` (True/False), `last_seen` and `messages`. Name the source with
@@ -89,19 +100,28 @@ Which sources a run used is recorded in `sources.json`, and every source-depende
 
 - **Enumeration only.** Each check is one ClientHello. The connection closes after the server's reply. No HTTP, no
   credentials, no payloads.
-- **Scope gate.** Addresses outside `--scope`, or inside `--deny`, are never contacted. A cloud name that now resolves
-  inside the scope is skipped by `cloud_http.py`.
-- **Rate.** One handshake every `--gap` seconds (default 3, minimum 1), one service at a time.
-- **Interception check.** A leaf certificate that chains to a trusted CA counts as clean. An untrusted leaf (device or
-  self-signed) is compared with Censys's record when available, and the run stops if they differ. Without Censys it is
-  marked unverified.
+- **Scope gate.** Addresses outside `--scope`, or inside `--deny`, are never probed. `cloud_http.py` contacts only names
+  in `--authorized`; it checks every A and AAAA answer against the scope and deny lists, skips a name that resolves inside
+  them, and connects to the checked address itself, so a DNS change between check and connection cannot redirect it.
+- **Rate.** One handshake every `--gap` seconds (default 3, minimum 1), one service at a time. Each check is at most one
+  TLS handshake by `openssl s_client` with empty input, after which the client closes the connection.
+- **Egress check.** This machine's public address is looked up with any HTTP proxy bypassed (OpenSSL does not use one),
+  for IPv6 too when there are IPv6 targets, and the run fails closed if it cannot be determined. A machine with
+  destination-specific routing (split-tunnel VPN) could still reach targets another way: run from a host whose routing
+  you know.
+- **Interception check.** On the first certificate of each service, before any further handshake: a leaf that chains to a
+  trusted CA and matches the service name (or address) counts as clean. Any other leaf (device-issued, self-signed or
+  mismatched) is compared with Censys's record when available, and the run stops if they differ; a match corroborates
+  but does not prove a clean path. Without Censys it is marked unverified.
   Caveat: if this machine trusts a TLS-inspection CA (common on managed corporate laptops), interception by it looks
   trusted. Run from a machine without such a CA.
-- **Interruptions.** Each service is written as soon as it finishes. Re-running into the same `--out` resumes.
+- **Interruptions.** Each service is written as soon as it finishes. Re-running into the same `--out` resumes, and refuses
+  if the egress or Censys configuration changed, so one run never mixes evidence from two vantages.
   `probe.py --reparse` rebuilds the derived columns from the recorded transcripts without sending anything.
 - **Report hygiene.** `report.py --deny-terms FILE` refuses to write when a listed term appears in the Markdown or the CSV.
   Use it to keep one client's name out of another client's report. Text that came from targets (names, redirect targets,
-  CNAMEs) is escaped before it goes into the Markdown tables.
+  CNAMEs) is escaped before it goes into the Markdown tables, and CSV cells that could be read as spreadsheet formulas are
+  prefixed with `'`.
 
 ## Outputs
 

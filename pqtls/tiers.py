@@ -27,7 +27,7 @@ CHECKS = [  # name, extra s_client args
 CHECK_NAMES = [n for n, _ in CHECKS]
 CORE = set(CHECK_NAMES) - {"tls13_classical"}
 LEGACY_CHECKS = ("tls12", "tls11", "tls10")
-KEEP = re.compile(r"^TIMEOUT|Negotiated TLS1.3 group|Temp Key|Peer sig|Protocol *:|Cipher is|alert|errno|"
+KEEP = re.compile(r"^TIMEOUT|^RC=|Negotiated TLS1.3 group|Temp Key|Peer sig|Protocol *:|Cipher is|alert|errno|"
                   r"Verif|no peer certificate|Connection refused|timed out|unexpected eof", re.I)
 
 
@@ -53,29 +53,51 @@ def parse(out):
     if r["version"] == "SSLv3":
         pm = re.search(r"Protocol\s*:\s*(\S+)", out)
         r["version"] = pm.group(1) if pm else r["version"]
-    r["ok"] = bool(r["cipher"]) and r["cipher"] != "(NONE)"
+    m = re.search(r"^RC=(\d+)", out, re.M)
+    r["rc"] = int(m.group(1)) if m else None  # s_client exit status (recorded since 1.0; absent in older transcripts)
+    r["ok"] = bool(r["cipher"]) and r["cipher"] != "(NONE)" and r["rc"] in (None, 0)
     r["timeout"] = out.startswith("TIMEOUT")
     m = re.search(r"alert number (\d+)", out)
     r["alert"] = int(m.group(1)) if m else None
+    # the server reset or closed the connection after receiving our offer (not a failure to connect, not a timeout)
+    r["closed"] = (not r["timeout"] and "connect:errno" not in out
+                   and bool(re.search(r"unexpected eof|errno=104|errno=32|connection reset by peer", out, re.I)))
     m = re.search(r"Verify return code: (\d+)", out)
     r["verify"] = int(m.group(1)) if m else None
     return r
 
 
 # ---- probe posture -------------------------------------------------------------------------------------------------
+TLS13_CHECKS = ("pq_pref", "pq_only", "pq_1024", "tls13_classical")
+
+
+def outcome(r):
+    """'ok' | 'refused' | 'unknown'.
+    refused = the server answered our offer with a TLS alert, or reset/closed the connection after receiving it (how many
+              TLS stacks and middleboxes turn down an unsupported version or group);
+    unknown = timeout, failure to connect at all, or a local error: no evidence either way."""
+    if r["ok"]: return "ok"
+    return "refused" if (r["alert"] is not None or r.get("closed")) else "unknown"
+
+
 def classify(res):
-    """Posture label + classical weaknesses, from the per-check results."""
+    """Posture label + classical weaknesses, from the per-check results. A negative claim (no hybrid, no TLS 1.3) needs
+    a conclusive refusal; when the deciding check gave no clear answer the posture is CHECKS_INCOMPLETE."""
     pref, only, k1024 = res["pq_pref"], res["pq_only"], res["pq_1024"]
     if not any(res[c]["ok"] for c in res):
         return "NO_HANDSHAKE", []
+    tls13 = [c for c in TLS13_CHECKS if c in res]
+    tls13_ok = any(res[c]["ok"] and res[c]["version"] == "TLSv1.3" for c in tls13)
     if pref["ok"] and pref["group"] and "MLKEM" in pref["group"].upper():
         pq = "PQ_HYBRID_PREFERRED"
-    elif only["ok"]:
+    elif only["ok"] or k1024["ok"]:
         pq = "PQ_HYBRID_SUPPORTED_NOT_PREFERRED"
-    elif pref["ok"]:
-        pq = "TLS13_CLASSICAL_ONLY"
+    elif tls13_ok:
+        pq = "TLS13_CLASSICAL_ONLY" if outcome(only) == "refused" else "CHECKS_INCOMPLETE"
+    elif all(outcome(res[c]) == "refused" for c in tls13):
+        pq = "NO_TLS13"  # every TLS 1.3 offer was refused; the hybrids are defined for TLS 1.3 only
     else:
-        pq = "NO_TLS13"  # the hybrids are defined for TLS 1.3 only
+        pq = "CHECKS_INCOMPLETE"
     weak = []
     if res["tls10"]["ok"]: weak.append("TLS1.0")
     if res["tls11"]["ok"]: weak.append("TLS1.1")
@@ -92,17 +114,17 @@ def classify(res):
 
 
 def classical13(res):
-    """'yes' = a classical-only TLS 1.3 offer completed; 'no' = refused; '' = not run, or timed out.
-    A timeout is not a refusal: reading it as one would make a hybrid service 'post-quantum only'."""
+    """'yes' = a classical-only TLS 1.3 offer completed; 'no' = refused with a TLS alert; '' = not run or no clear answer.
+    A timeout or reset is not a refusal: reading it as one would make a hybrid service 'post-quantum only'."""
     r = res.get("tls13_classical")
-    if r is None or r["timeout"]:
-        return ""
-    return "yes" if r["ok"] and r["version"] == "TLSv1.3" else "no"
+    if r is None: return ""
+    if r["ok"] and r["version"] == "TLSv1.3": return "yes"
+    return "no" if outcome(r) == "refused" else ""
 
 
 def indeterminate(res):
-    """Legacy checks that timed out: no evidence either way, so they cannot support a 'no fallback' tier."""
-    return ";".join(c for c in LEGACY_CHECKS if c in res and res[c]["timeout"])
+    """Legacy checks with no clear answer (timeout, reset, EOF, local error): they cannot support a 'no fallback' tier."""
+    return ";".join(c for c in LEGACY_CHECKS if c in res and outcome(res[c]) == "unknown")
 
 
 def no_reply(res, transcripts):
@@ -173,7 +195,8 @@ def disagrees(row):
 TIERS = {
     "PQ_FULL": dict(
         label="Post-quantum only (hybrid key exchange, no fallback)",
-        meaning="Every connection uses post-quantum key exchange; older protocols and classical-only clients are refused.",
+        meaning=("Negotiated the hybrid, and refused every older protocol and every classical-only TLS 1.3 offer we tested "
+                 "(X25519, P-256, P-384, P-521)."),
         nsa="Partly: key exchange is protected; the full CNSA 2.0 end state also needs ML-KEM-1024 and ML-DSA certificates",
         next="None for key exchange. Keep firmware current so the hybrid stays on; plan the certificate migration (P2)."),
     "PQ_CLASSICAL_FALLBACK": dict(
@@ -183,10 +206,11 @@ TIERS = {
         next=("Current clients already get the hybrid. Once all of your clients support it, stop accepting TLS 1.3 offers "
               "with classical groups only, so every session is post-quantum; keep them until then for compatibility (K3).")),
     "PQ_CLASSICAL_UNTESTED": dict(
-        label="Hybrid, no legacy protocols; classical-only TLS 1.3 not tested",
-        meaning="Post-quantum for current clients and no older protocols; classical-only clients not yet tested.",
+        label="Hybrid, no legacy protocols seen; fallback checks incomplete",
+        meaning=("Post-quantum for current clients and no older protocol answered, but at least one fallback check gave no "
+                 "clear answer (timeout or failure to connect), so a classical fallback is not ruled out."),
         nsa="No: allowed interim step at best",
-        next="Re-check whether TLS 1.3 offers with classical groups only are still accepted."),
+        next="Re-run the probe for this service to complete the fallback checks (classical-only TLS 1.3 and older versions)."),
     "PQ_HYBRID_LEGACY": dict(
         label="Hybrid offered, legacy fallback still accepted (weak)",
         meaning="Post-quantum for current clients, but TLS 1.2 or older still lets other clients connect classically.",
@@ -209,6 +233,11 @@ TIERS = {
         meaning="Older protocol only; post-quantum is not possible until TLS 1.3 is enabled.",
         nsa="No",
         next="Enable TLS 1.3 first (N3); post-quantum key exchange is only defined for TLS 1.3."),
+    "CHECKS_INCOMPLETE": dict(
+        label="TLS answered, but the post-quantum checks did not complete",
+        meaning="The check that decides post-quantum support gave no clear answer (timeout or failure to connect).",
+        nsa="Not assessed",
+        next=("Not assessed. Re-run the probe for this service; if it repeats, look for a filtering device in front of it.")),
     "NO_HANDSHAKE": dict(
         label="No TLS handshake completed from our vantage",
         meaning="We could not connect from our test location, so it was not assessed.",

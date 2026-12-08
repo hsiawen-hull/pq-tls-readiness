@@ -70,13 +70,15 @@ def table_row(r):
 def intercept_text(rows):
     live = [r for r in rows if T.base(r["pq_posture"]) != "NO_HANDSHAKE"]
     unv = sum(1 for r in live if (r.get("path_check") or "").startswith("unverified"))
-    t = ("- We checked that nothing between us and your services was intercepting TLS: certificates that chain to a "
-         "public CA verified normally")
+    t = ("- We checked for TLS interception on our path: certificates that chain to a CA our test machine trusts and match "
+         "the service's name (or address) verified normally")
     if T.used(SRC, "interception_reference"):
-        t += ", and device or self-signed certificates were compared with what Censys records for the same address."
+        t += (", and other certificates (device-issued, self-signed or mismatched) were compared with what Censys has "
+              "recorded for the same address. A match there corroborates, but does not prove, a clean path.")
     else:
-        t += (". A device or self-signed certificate can only be checked against an outside record of what the device "
-              "serves, and none was available for this report.")
+        t += (". Other certificates (device-issued, self-signed or mismatched) can only be checked against an outside "
+              "record of what the device serves, and none was available for this report.")
+    t += " This check cannot see interception by an inspection CA that the test machine itself trusts."
     if unv:
         t += (f" {unv} service{'s' if unv != 1 else ''} presented a certificate that could not be compared, so "
               f"interception on our path was not ruled out for {'it' if unv == 1 else 'them'}.")
@@ -104,12 +106,19 @@ def crosscheck_text():
 # ---- per-row rendering -------------------------------------------------------------------------------------------------
 def md(s):
     """Target-controlled text (names, redirect targets, CNAMEs) goes into Markdown tables: neutralise the syntax."""
-    return re.sub(r"([|`*_\[\]<>])", r"\\\1", str(s)).replace("\n", " ").replace("\r", " ")
+    return re.sub(r"([\\|`*_\[\]<>#])", r"\\\1", str(s)).replace("\n", " ").replace("\r", " ")
+
+
+def cell(v):
+    """CSV cell safe to open in a spreadsheet: text starting with = + - @ (or a tab/CR) is prefixed with ' so it is
+    never evaluated as a formula."""
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 
 def vendor(p):
     c = p.get("cname", "")
-    return f"{md(c)} (DNS CNAME)" if c else "not identified from DNS"
+    return md(c) if c else "not identified from DNS"
 
 
 def older(r):
@@ -125,7 +134,7 @@ def older(r):
     m = re.search(r"WEAK_DH\((\d+)\)", w)
     if m: out.append(f"uses a weak {m.group(1)}-bit Diffie-Hellman group")
     s3 = SSL3.get(f"{r['ip']}:{r['port']}")
-    if s3: out.append(f"{SRC['external'].get('name', 'an external source')} also reports SSLv3 (last seen {s3}; "
+    if s3: out.append(f"{md(SRC['external'].get('name', 'an external source'))} also reports SSLv3 (last seen {md(s3)}; "
                       "OpenSSL 3 cannot test SSLv3)")
     return out
 
@@ -232,12 +241,15 @@ def main(argv=None):
     k1024 = [r for r in rows if "+MLKEM1024" in r["pq_posture"]]
     edge = [r for r in rows if T.is_edge(r["role"])]
     servers = [r for r in rows if not T.is_edge(r["role"])]
-    n = len(rows); assessed = n - C["NO_HANDSHAKE"]
+    incomplete = C["CHECKS_INCOMPLETE"]
+    n = len(rows); assessed = n - C["NO_HANDSHAKE"] - incomplete
     pq_ok, mid, untested = C["PQ_FULL"], C["PQ_CLASSICAL_FALLBACK"], C["PQ_CLASSICAL_UNTESTED"]
     weak_h = C["PQ_HYBRID_LEGACY"] + C["PQ_HYBRID_SUPPORTED_NOT_PREFERRED"]
     n_old = sum(1 for r in rows if older(r))
     disagree = [r for r in rows if T.disagrees(r)]
-    when = rows[0]["probed_at"][:10]
+    dates = sorted(r["probed_at"][:10] for r in rows if r.get("probed_at"))
+    when = dates[0]
+    span = when if dates[0] == dates[-1] else f"between {dates[0]} and {dates[-1]}"
     edge_need = any(base(r) in ("NO_TLS13", "TLS13_CLASSICAL_ONLY") for r in edge)
     order = []
     if any(T.has_old(r) for r in rows) or SSL3: order.append("N1")
@@ -262,13 +274,15 @@ def main(argv=None):
     w((f"We checked how {assessed} of {n} internet-facing TLS services at {a.name} negotiate encryption keys, and "
        if assessed != n else f"We checked how {n} internet-facing TLS services at {a.name} negotiate encryption keys, and ") +
       "whether they use the new hybrid post-quantum key exchange (ML-KEM combined with X25519). "
-      f"**{pq_ok} of {assessed}** {'uses' if pq_ok == 1 else 'use'} post-quantum key exchange with no fallback: "
-      f"{'it negotiates' if pq_ok == 1 else 'they negotiate'} the hybrid and refuse{'s' if pq_ok == 1 else ''} both older "
-      "protocols and classical-only TLS 1.3. "
+      f"**{pq_ok} of {assessed}** {'uses' if pq_ok == 1 else 'use'} post-quantum key exchange with no fallback in our "
+      f"tests: {'it negotiates' if pq_ok == 1 else 'they negotiate'} the hybrid and refuse{'s' if pq_ok == 1 else ''} every "
+      "older protocol and classical-only TLS 1.3 offer we made. "
       + (f"{mid} {'is' if mid == 1 else 'are'} post-quantum with a classical fallback: current clients get the hybrid, but a "
          "client offering only classical groups still gets classical key exchange. " if mid else "")
-      + (f"{untested} {'offers' if untested == 1 else 'offer'} the hybrid with no older protocols, but whether a client "
-         "offering only classical groups is still accepted was not tested. " if untested else "")
+      + (f"{untested} {'offers' if untested == 1 else 'offer'} the hybrid with no older protocol answering, but at least one "
+         "fallback check gave no clear answer, so a classical fallback is not ruled out. " if untested else "")
+      + (f"{incomplete} {'service' if incomplete == 1 else 'services'} answered TLS but the post-quantum checks did not "
+         "complete; re-run them. " if incomplete else "")
       + (f"{weak_h} more {'offers' if weak_h == 1 else 'offer'} the hybrid but still {'accepts' if weak_h == 1 else 'accept'} "
          f"TLS 1.2 or older (or {'chooses' if weak_h == 1 else 'choose'} a classical group first), so clients that do not use "
          f"the hybrid get classical sessions; {'it is' if weak_h == 1 else 'these are'} counted as weak. " if weak_h else "")
@@ -279,7 +293,8 @@ def main(argv=None):
     w("")
     w("Why it matters: traffic recorded today with classical key exchange could be decrypted later by a large quantum "
       "computer (\"harvest now, decrypt later\"). Hybrid post-quantum key exchange closes that gap for new sessions. "
-      "This report is for planning: nothing in it needs emergency change.")
+      "The post-quantum findings are for planning; the older encryption listed separately should be rated through your "
+      "usual vulnerability process.")
     w("")
     w("| Key-exchange posture | Services |")
     w("|---|---|")
@@ -320,8 +335,8 @@ def main(argv=None):
     w("## Servers and applications")
     w("")
     for x in table_head(): w(x)
-    srt = ["NO_TLS13", "TLS13_CLASSICAL_ONLY", "PQ_HYBRID_SUPPORTED_NOT_PREFERRED", "PQ_HYBRID_LEGACY", "NO_HANDSHAKE",
-           "PQ_CLASSICAL_UNTESTED", "PQ_CLASSICAL_FALLBACK", "PQ_FULL"]
+    srt = ["NO_TLS13", "TLS13_CLASSICAL_ONLY", "PQ_HYBRID_SUPPORTED_NOT_PREFERRED", "PQ_HYBRID_LEGACY", "CHECKS_INCOMPLETE",
+           "NO_HANDSHAKE", "PQ_CLASSICAL_UNTESTED", "PQ_CLASSICAL_FALLBACK", "PQ_FULL"]
     for r in sorted(servers, key=lambda r: (srt.index(r["tier"]), r["sni"] or r["ip"])): w(table_row(r))
     w("")
     if third_party(): w(key_text()); w("")
@@ -343,25 +358,28 @@ def main(argv=None):
         http_f = f"{a.dir}/cloud_http.csv"
         cls = {r["host"]: r for r in T.read_csv(http_f)} if os.path.exists(http_f) else {}
         name = lambda p: p["asset"].rsplit(":", 1)[0]  # noqa: E731
-        groups = {"service": [], "redirect": [], "unreachable": [], "unresolved": [], "unchecked": []}
+        groups = {"service": [], "redirect": [], "unreachable": [], "unresolved": [], "unchecked": [], "not_contacted": [],
+                  "in_scope": []}
         for p in sorted(passive, key=name):
             c = cls.get(name(p), {}).get("cloud_class")
+            c = {"not_authorized": "not_contacted", "denied": "not_contacted"}.get(c, c)
             groups[c if c in groups else ("unchecked" if cls else "service")].append(p)
         listed = [p for p in passive if p not in groups["unresolved"]]
-        w("## Cloud and vendor-hosted services")
+        w("## Hosted elsewhere (cloud, vendor or partner)")
         w("")
-        w(f"{len(listed)} {a.name} names are served from cloud or vendor platforms. We did not test these: the provider "
-          "controls their TLS, so this report states no post-quantum result for them. Confirm each provider's "
-          "post-quantum roadmap with the vendor (K2). Cloud addresses change, so they are listed by name; the vendor is "
-          "taken from the name's public DNS record.")
+        w(f"{len(listed)} names from discovery resolve outside the address ranges tested for {a.name}: they are hosted "
+          "elsewhere (cloud, vendor or partner). We did not test their encryption: whoever hosts them controls their TLS, so "
+          "this report states no post-quantum result for them. Confirm each provider's post-quantum roadmap (K2). Addresses "
+          "change, so they are listed by name; the provider shown is the name's public DNS CNAME, and ownership of each "
+          "name was not verified.")
         if cls:
             cloud_when = min(r["checked_at"][:10] for r in cls.values())
             w("")
-            w(f"On {cloud_when} each name received at most a few header-only web requests (no page content, no redirect "
-              "followed) to tell real services from names that only forward visitors elsewhere or no longer answer.")
+            w(f"On {cloud_when} each name authorized for it received at most a few header-only web requests (no page content, "
+              "no redirect followed) to tell real services from names that only forward visitors elsewhere or no longer answer.")
         w("")
         if cls: w(f"### Services ({len(groups['service'])})"); w("")
-        w("| Hostname | Vendor attribution |")
+        w("| Hostname | Provider (DNS CNAME) |")
         w("|---|---|")
         for p in groups["service"]: w(f"| {md(name(p))} | {vendor(p)} |")
         w("")
@@ -371,7 +389,7 @@ def main(argv=None):
             w("These names only send visitors to another address. The connection is still encrypted by the platform that "
               "answers for the name (listed under vendor), so that platform's roadmap covers them.")
             w("")
-            w("| Hostname | Redirects to | Vendor attribution |")
+            w("| Hostname | Redirects to | Provider (DNS CNAME) |")
             w("|---|---|---|")
             for p in groups["redirect"]:
                 w(f"| {md(name(p))} | {md(cls[name(p)]['location'].split('?')[0][:90])} | {vendor(p)} |")
@@ -383,7 +401,7 @@ def main(argv=None):
               "hosting-platform error). If the service behind a name has been retired, remove the DNS record: a stale "
               "record left pointing at a hosting platform can sometimes be claimed by someone else.")
             w("")
-            w("| Hostname | Observed | Vendor attribution |")
+            w("| Hostname | Observed | Provider (DNS CNAME) |")
             w("|---|---|---|")
             for p in groups["unreachable"]:
                 r = cls[name(p)]; e = r["error"].replace(" (twice)", "")
@@ -391,12 +409,33 @@ def main(argv=None):
                     + (", on two checks" if "(twice)" in r["error"] else "")
                 w(f"| {md(name(p))} | {obs} | {vendor(p)} |")
             w("")
+        if groups["in_scope"]:
+            w(f"### Now inside the tested ranges ({len(groups['in_scope'])})")
+            w("")
+            w("When the web check ran, these names resolved inside the tested ranges, so they were skipped there; test them "
+              "with the probe instead.")
+            w("")
+            w("| Hostname | Provider (DNS CNAME) |")
+            w("|---|---|")
+            for p in groups["in_scope"]: w(f"| {md(name(p))} | {vendor(p)} |")
+            w("")
+        if groups["not_contacted"]:
+            w(f"### Not contacted ({len(groups['not_contacted'])})")
+            w("")
+            w("These names were not authorized for the web check (or resolve into excluded ranges), so it is not known "
+              "whether they are real services.")
+            w("")
+            w("| Hostname | Provider (DNS CNAME) |")
+            w("|---|---|")
+            for p in groups["not_contacted"]: w(f"| {md(name(p))} | {vendor(p)} |")
+            w("")
         if groups["unchecked"]:
             w(f"### Not checked ({len(groups['unchecked'])})")
             w("")
-            w("These names were added after the web check ran, so it is not known whether they are real services.")
+            w("These names are not in the web-check results (added after it ran), so it is not known whether they are real "
+              "services.")
             w("")
-            w("| Hostname | Vendor attribution |")
+            w("| Hostname | Provider (DNS CNAME) |")
             w("|---|---|")
             for p in groups["unchecked"]: w(f"| {md(name(p))} | {vendor(p)} |")
             w("")
@@ -435,9 +474,9 @@ def main(argv=None):
       "testing." + (f" {a.discovery_note.strip()}" if a.discovery_note.strip() else ""))
     w("")
     if T.used(SRC, "discovery_names") or passive:
-        w("- **Cloud and vendor names.** Host names from discovery were looked up in public DNS; names that point outside "
-          "the authorized ranges are listed as cloud or vendor-hosted, and the vendor shown is the one the name's public "
-          "DNS record points to (its CNAME), not a guess from the certificate or the web page.")
+        w("- **Names hosted elsewhere.** Host names from discovery were looked up in public DNS (IPv4 and IPv6); names that "
+          "point outside the authorized ranges are listed as hosted elsewhere, and the provider shown is the one the name's "
+          "public DNS record points to (its CNAME), not a guess from the certificate or the web page.")
     sc = [n for n, k in (("Censys", "censys"), ("Shodan", "shodan")) if T.used(SRC, k)]
     if sc:
         w(f"- **Internet-wide scan records.** {T.join_names(sc)} publish{'' if len(sc) > 1 else 'es'} what "
@@ -451,7 +490,7 @@ def main(argv=None):
     w("")
     w("### Testing")
     w("")
-    w(f"- Each service in scope received seven TLS handshakes on {when}, spaced seconds apart: hybrid offered first (as "
+    w(f"- Each service in scope received up to seven TLS handshakes {'on ' if span == when else ''}{span}, spaced seconds apart: hybrid offered first (as "
       "current browsers do), hybrid only, ML-KEM-1024 hybrid only, TLS 1.2, and three legacy checks. No web requests, "
       "logins or payloads were sent. Testing came from a single location, so a service that did not answer may still be "
       "reachable from elsewhere.")
@@ -467,9 +506,10 @@ def main(argv=None):
     w("- Three tiers. **Post-quantum only:** negotiates the hybrid and refuses TLS 1.2 and older as well as classical-only "
       "TLS 1.3. **Post-quantum with classical fallback:** current clients get the hybrid, but a client offering only "
       "classical groups is still accepted. **Weak:** offers the hybrid but still accepts TLS 1.2 or older. In the last two, "
-      "clients that do not use the hybrid get classical sessions, which can be recorded now and decrypted later. TLS 1.3's "
-      "downgrade protection stops an attacker from forcing a hybrid-capable client onto classical key exchange, so the "
-      "exposure is the clients that cannot use the hybrid.")
+      "clients that do not use the hybrid get classical sessions, which can be recorded now and decrypted later. Results "
+      "describe the offers we made; a client offering other groups or versions was not tested. A refusal means the server "
+      "answered our offer with a TLS alert or closed the connection after receiving it; a timeout or a failure to connect "
+      "is reported as incomplete, never as refused.")
     if passive and os.path.exists(f"{a.dir}/cloud_http.csv"):
         w("- Cloud and vendor names were not tested for encryption; they received only the header-only web check above.")
     w(intercept_text(rows))
@@ -498,9 +538,9 @@ def main(argv=None):
                  "guidance_ids", "probed_at"])
     for r in rows:
         step, ids = T.actions(r)
-        wr.writerow([r["sni"] or r["ip"], r["ip"], r["port"], r["role"], r["tier"], posture(r), protocols(r), group(r),
-                     "; ".join(older(r)), "+MLKEM1024" in r["pq_posture"], r.get("external_pq", ""), r.get("censys_pq", ""),
-                     r.get("shodan_pq", ""), verify(r), step, ";".join(ids), r["probed_at"]])
+        wr.writerow([cell(x) for x in (r["sni"] or r["ip"], r["ip"], r["port"], r["role"], r["tier"], posture(r), protocols(r),
+                     group(r), "; ".join(older(r)), "+MLKEM1024" in r["pq_posture"], r.get("external_pq", ""),
+                     r.get("censys_pq", ""), r.get("shodan_pq", ""), verify(r), step, ";".join(ids), r["probed_at"])])
     csv_text = buf.getvalue()
 
     hits = deny_hits(text + "\n" + csv_text, a.deny_terms)  # both outputs, before either is written

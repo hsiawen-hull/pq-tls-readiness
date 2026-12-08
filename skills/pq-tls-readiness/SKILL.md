@@ -34,7 +34,7 @@ D=runs/<org>-<YYYYMMDD>
 python3 pqtls/probe.py --targets $D/targets.csv --scope $D/scope.txt --out $D        # handshakes (needs OpenSSL 3.5+)
 python3 pqtls/vantage.py --dir $D                                                     # optional: needs Censys/Shodan keys
 python3 pqtls/join.py --dir $D --scope $D/scope.txt [--external-name "<source>"]
-python3 pqtls/cloud_http.py --dir $D --scope $D/scope.txt                             # optional: HEAD per cloud name
+python3 pqtls/cloud_http.py --dir $D --scope $D/scope.txt --authorized $D/names-ok.txt   # optional: see below
 python3 pqtls/report.py --dir $D --name "<Organization>" --out $D/report --author "<who>" [--deny-terms deny.txt]
 ```
 
@@ -42,7 +42,12 @@ python3 pqtls/report.py --dir $D --name "<Organization>" --out $D/report --autho
   view) or its network is one the operator listed as forbidden. Run from another vantage.
 - If the probe stops with an interception error, stop the whole assessment. Something on this machine's path may be
   re-signing TLS. Report it to the person who authorized the test.
-- If a run is interrupted, re-run the same command: finished services are kept and skipped.
+- If a run is interrupted, re-run the same command: finished services are kept and skipped. If the egress changed in the
+  meantime, the probe refuses; start a new `--out` directory instead of mixing the two.
+- `cloud_http.py` contacts hosts outside the scope (cloud and vendor platforms). Run it only for names whose owner and
+  host have agreed, listed one per line in `--authorized`; leave it out otherwise. The names are still listed in the report.
+- A row reading "checks incomplete" or "fallback checks incomplete" means a check gave no clear answer (timeout or
+  failure to connect). Re-run those services; never describe them as refusing anything.
 
 ## 3. Review before sharing
 
@@ -61,6 +66,9 @@ python3 pqtls/report.py --dir $D --name "<Organization>" --out $D/report --autho
 |---|---|
 | `OpenSSL 3.5 or newer is required` | Install a newer OpenSSL, or put one first on `PATH` |
 | `refusing to run without a scope` | Write `scope.txt`, one CIDR per line |
+| `not a valid CIDR range (host bits set...)` | Write the network address (`198.51.100.0/24`) or a single address, never `198.51.100.42/24` |
+| `IPv6 egress address undetermined` | IPv6 targets but no working IPv6 route from this machine: remove them or run elsewhere |
+| `different egress or Censys configuration` | The run was started from another vantage: use a new `--out` directory |
 | `[skip] ... outside --scope` | The target is not in an authorized range: confirm before adding the range |
 | `no 'tier' column` | Run `probe.py --reparse --out <dir>`, then `join.py` (no network) |
 | `probe_results.csv changed after join.py` | Re-run `join.py` before `report.py` |
