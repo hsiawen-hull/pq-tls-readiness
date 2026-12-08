@@ -1,0 +1,12 @@
+ip,port,sni,role,source
+198.51.100.10,443,vpn.example.edu,edge-vpn,synthetic
+198.51.100.20,443,www.example.edu,server,synthetic
+198.51.100.21,443,portal.example.edu,server,synthetic
+198.51.100.22,443,sso.example.edu,server-idp,synthetic
+198.51.100.23,443,mail.example.edu,server,synthetic
+198.51.100.24,443,lms.example.edu,server,synthetic
+198.51.100.25,443,old.example.edu,server-legacy,synthetic
+198.51.100.30,443,,server,synthetic
+198.51.100.31,8443,files.example.edu,server,synthetic
+198.51.100.40,10443,,edge-firewall-sample,synthetic
+192.0.2.99,443,stray.example.net,server,synthetic

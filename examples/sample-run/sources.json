@@ -1,0 +1,23 @@
+{
+ "discovery_names": {
+  "at": "2026-01-15T10:03:07-08:00",
+  "detail": "4 names: 1 in scope or probed, 1 unresolved, 2 cloud/vendor",
+  "status": "used"
+ },
+ "egress_check": {
+  "at": "2026-01-15T10:00:01-08:00",
+  "detail": "egress 203.0.113.7 AS64496 TEST-EGRESS; not inside scope",
+  "status": "used"
+ },
+ "external": {
+  "at": "2026-01-15T10:03:05-08:00",
+  "detail": "no external_tls_findings.csv",
+  "name": "External findings",
+  "status": "not configured"
+ },
+ "interception_reference": {
+  "at": "2026-01-15T10:00:03-08:00",
+  "detail": "no Censys key: untrusted leaves cannot be compared",
+  "status": "not configured"
+ }
+}

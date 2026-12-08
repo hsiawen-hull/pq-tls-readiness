@@ -1,0 +1,3 @@
+asset,observed,cname,why_not_probed
+apply.example.edu:443,192.0.2.10:443,example-apply.vendor.example,"cloud/vendor-hosted (outside scope, from DNS): listed, not probed"
+pay.example.edu:443,192.0.2.20:443,pay-frontdoor.cdn.example,"cloud/vendor-hosted (outside scope, from DNS): listed, not probed"

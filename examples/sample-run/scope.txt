@@ -1,0 +1,2 @@
+# authorized ranges (documentation range, RFC 5737)
+198.51.100.0/24

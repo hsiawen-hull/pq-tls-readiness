@@ -1,0 +1,4 @@
+apply.example.edu
+gone.example.edu
+pay.example.edu
+www.example.edu

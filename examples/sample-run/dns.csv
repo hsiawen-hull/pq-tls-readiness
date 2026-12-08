@@ -1,0 +1,9 @@
+name,addresses,resolved_at
+files.example.edu,,2026-01-15T10:03:09-08:00
+lms.example.edu,,2026-01-15T10:03:09-08:00
+mail.example.edu,,2026-01-15T10:03:09-08:00
+old.example.edu,,2026-01-15T10:03:09-08:00
+portal.example.edu,,2026-01-15T10:03:09-08:00
+sso.example.edu,,2026-01-15T10:03:09-08:00
+vpn.example.edu,,2026-01-15T10:03:09-08:00
+www.example.edu,198.51.100.20,2026-01-15T10:03:09-08:00
